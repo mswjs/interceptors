@@ -2,6 +2,7 @@ import net from 'node:net'
 import {
   METHODS,
   STATUS_CODES,
+  ClientRequest,
   ServerResponse,
   IncomingMessage,
 } from 'node:http'
@@ -655,6 +656,12 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * attach their readers right before writing; "setImmediate" lets
          * those writes, including ones from nested ticks of the "connect"
          * listeners, land first.
+         *
+         * A socket assigned to an `http.ClientRequest` ("_httpMessage") is
+         * never waiting for the server to speak first: the request reads
+         * the socket as soon as it gets it but writes nothing until it
+         * flushes its headers (e.g. a late `req.end()` or a piped body).
+         * Keep such a socket pending for that write.
          */
         const onClientRead = (event: string | symbol) => {
           if (event !== 'data' && event !== 'readable') {
@@ -664,7 +671,11 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           rawSocket.removeListener('newListener', onClientRead)
 
           setImmediate(() => {
-            if (isHttpConnection === undefined && shouldPassthrough()) {
+            if (
+              isHttpConnection === undefined &&
+              !(rawSocket._httpMessage instanceof ClientRequest) &&
+              shouldPassthrough()
+            ) {
               socketController.passthrough()
             }
           })
