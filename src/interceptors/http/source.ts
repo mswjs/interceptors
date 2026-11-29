@@ -848,8 +848,13 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
        * attributed to its initiator (e.g. `fetch`) instead of being
        * left to nobody. Node.js 24+ scopes callbacks to the context
        * current when they were scheduled, which is not that context.
+       * @note Emit "close" no sooner than the check phase, like the
+       * handle close callback of a real socket, so the client's code
+       * following the response end runs before its "close" listeners
+       * tear the socket down (e.g. "TLSSocket" nulls its response on
+       * "close" but clears its "ssl" only in a later "setImmediate").
        */
-      process.nextTick(() => {
+      setImmediate(() => {
         if (connectionRequestContext) {
           requestContext.run(connectionRequestContext, emitClose)
         } else {
