@@ -592,7 +592,17 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
               pendingRequestController = requestController
 
               try {
-                await handleRequest(context)
+                /**
+                 * @note Handle the request outside of its own request context.
+                 * The listeners are not a part of the request they handle, so
+                 * the connections they open (e.g. a server-first TCP socket)
+                 * must not be attributed to it and kept pending for an HTTP
+                 * request that never comes.
+                 * @see https://github.com/mswjs/msw/issues/2842
+                 */
+                await requestContext.exit(() => {
+                  return handleRequest(context)
+                })
               } finally {
                 pendingRequestController = undefined
                 abortPendingRequest = undefined
