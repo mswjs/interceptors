@@ -2,7 +2,6 @@ import net from 'node:net'
 import {
   METHODS,
   STATUS_CODES,
-  ClientRequest,
   ServerResponse,
   IncomingMessage,
 } from 'node:http'
@@ -673,7 +672,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           setImmediate(() => {
             if (
               isHttpConnection === undefined &&
-              !(rawSocket._httpMessage instanceof ClientRequest) &&
+              !rawSocket._httpMessage &&
               shouldPassthrough()
             ) {
               socketController.passthrough()
