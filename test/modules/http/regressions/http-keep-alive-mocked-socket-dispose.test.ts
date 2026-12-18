@@ -4,6 +4,7 @@ import net from 'node:net'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { once } from 'node:events'
 import { setTimeout } from 'node:timers/promises'
+import { text } from 'node:stream/consumers'
 import diagnosticsChannel from 'node:diagnostics_channel'
 import { Agent, fetch } from 'undici'
 import { createTestHttpServer } from '@epic-web/test-server/http'
@@ -475,4 +476,32 @@ it('passes through an Undici request yet to be written to a reused mocked connec
 
   expect.soft(response.status).toBe(200)
   await expect(response.text()).resolves.toBe('hello')
+})
+
+it('destroys a mocked connection whose response is yet to be read when disposed', async () => {
+  interceptor.apply()
+  interceptor.on('request', ({ controller }) => {
+    controller.respondWith(
+      new Response('mocked', {
+        headers: { 'content-length': '6' },
+      })
+    )
+  })
+
+  const agent = new http.Agent({ keepAlive: true })
+  onTestFinished(() => agent.destroy())
+
+  const request = http.get('http://localhost/resource', { agent })
+  const response = await new Promise<http.IncomingMessage>((resolve) => {
+    request.on('response', resolve)
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  interceptor.dispose()
+
+  expect(
+    request.socket?.destroyed,
+    'does not pass the connection through to the actual server'
+  ).toBe(true)
+  await expect(text(response)).resolves.toBe('mocked')
 })

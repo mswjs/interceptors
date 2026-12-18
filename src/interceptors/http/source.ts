@@ -245,12 +245,21 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
         }
 
         /**
+         * @note The socket stays assigned to its `http.ClientRequest` until
+         * the response is read in full, long after the request is written.
+         * Remember the request that has started writing to tell it apart
+         * from the one that is yet to.
+         */
+        let writtenHttpMessage: net.Socket['_httpMessage']
+
+        /**
          * @note Undici also keeps the connections it has no request for
          * (e.g. the one it reopens for an aborted request). Those are idle.
          */
         const hasUnwrittenRequest = () => {
           return (
-            rawSocket._httpMessage != null ||
+            (rawSocket._httpMessage != null &&
+              rawSocket._httpMessage !== writtenHttpMessage) ||
             undiciRequestSockets.has(rawSocket)
           )
         }
@@ -281,6 +290,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          */
         const onRequestData = (chunk: Buffer) => {
           hasActiveExchange = true
+          writtenHttpMessage = rawSocket._httpMessage
           undiciRequestSockets.delete(rawSocket)
 
           if (isHttpConnection === false) {
