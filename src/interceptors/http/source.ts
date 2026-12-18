@@ -869,12 +869,18 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
     }
 
     /**
-     * @note A response to a "HEAD" request never has a body. The client
-     * completes it from the headers alone and may reuse the socket for
-     * the next request. Release the body instead of reading it so its
-     * late errors do not destroy the socket that is no longer its own.
+     * @note A response to a "HEAD" request and a zero-length response
+     * never have a body. The client completes them from the headers alone
+     * and may reuse the socket for the next request. Release the body
+     * instead of reading it so its late errors do not destroy the socket
+     * that is no longer its own.
      */
-    if (response.body && request.method === 'HEAD') {
+    const isBodilessResponse =
+      request.method === 'HEAD' ||
+      (response.headers.get('content-length') === '0' &&
+        !response.headers.has('transfer-encoding'))
+
+    if (response.body && isBodilessResponse) {
       response.body.cancel().catch((error) => {
         httpLogger.verbose('failed to cancel the response body: %o', error)
       })
