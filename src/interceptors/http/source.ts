@@ -66,24 +66,38 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
      * @note Undici writes the request headers together with the first
      * chunk of the request body, which may arrive late (e.g. a stream).
      * Unlike `http.ClientRequest`, it leaves no trace of itself on the
-     * socket, so remember the sockets it connects until their first write.
+     * socket, so remember the sockets it connects, and the ones it has
+     * dispatched a request to that is yet to be written.
      */
-    const pendingUndiciSockets = new WeakSet<net.Socket>()
-    const onUndiciConnected = (message: unknown) => {
-      if (
-        typeof message === 'object' &&
-        message !== null &&
-        'socket' in message &&
-        message.socket instanceof net.Socket
-      ) {
-        pendingUndiciSockets.add(message.socket)
+    const undiciSockets = new WeakSet<net.Socket>()
+    const undiciRequestSockets = new WeakSet<net.Socket>()
+    const rememberSocket = (sockets: WeakSet<net.Socket>) => {
+      return (message: unknown) => {
+        if (
+          typeof message === 'object' &&
+          message !== null &&
+          'socket' in message &&
+          message.socket instanceof net.Socket
+        ) {
+          sockets.add(message.socket)
+        }
       }
     }
+    const onUndiciConnected = rememberSocket(undiciSockets)
+    const onUndiciSendHeaders = rememberSocket(undiciRequestSockets)
     diagnosticsChannel.subscribe('undici:client:connected', onUndiciConnected)
+    diagnosticsChannel.subscribe(
+      'undici:client:sendHeaders',
+      onUndiciSendHeaders
+    )
     this.subscriptions.push(() => {
       diagnosticsChannel.unsubscribe(
         'undici:client:connected',
         onUndiciConnected
+      )
+      diagnosticsChannel.unsubscribe(
+        'undici:client:sendHeaders',
+        onUndiciSendHeaders
       )
     })
 
@@ -139,7 +153,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
            * not idle. Nothing handles that request once this source is
            * disposed: let it reach the actual server.
            */
-          if (isAwaitingHttpRequest() && shouldPassthrough()) {
+          if (hasUnwrittenRequest() && shouldPassthrough()) {
             socketController.passthrough()
             return
           }
@@ -217,10 +231,18 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * write nothing until they flush the request headers (e.g. a late
          * `req.end()` or a piped body).
          */
-        const isAwaitingHttpRequest = () => {
+        const isHttpClientSocket = () => {
+          return rawSocket._httpMessage != null || undiciSockets.has(rawSocket)
+        }
+
+        /**
+         * @note Undici also keeps the connections it has no request for
+         * (e.g. the one it reopens for an aborted request). Those are idle.
+         */
+        const hasUnwrittenRequest = () => {
           return (
             rawSocket._httpMessage != null ||
-            pendingUndiciSockets.has(rawSocket)
+            undiciRequestSockets.has(rawSocket)
           )
         }
 
@@ -250,7 +272,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          */
         const onRequestData = (chunk: Buffer) => {
           hasActiveExchange = true
-          pendingUndiciSockets.delete(rawSocket)
+          undiciRequestSockets.delete(rawSocket)
 
           if (isHttpConnection === false) {
             passthroughNonHttp()
@@ -732,7 +754,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           setImmediate(() => {
             if (
               isHttpConnection === undefined &&
-              !isAwaitingHttpRequest() &&
+              !isHttpClientSocket() &&
               shouldPassthrough()
             ) {
               socketController.passthrough()

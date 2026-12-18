@@ -3,6 +3,8 @@ import http from 'node:http'
 import net from 'node:net'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { once } from 'node:events'
+import { setTimeout } from 'node:timers/promises'
+import diagnosticsChannel from 'node:diagnostics_channel'
 import { Agent, fetch } from 'undici'
 import { createTestHttpServer } from '@epic-web/test-server/http'
 import { HttpRequestInterceptor } from '#/src/interceptors/http'
@@ -320,4 +322,61 @@ it('passes through an Undici request yet to be written when disposed', async () 
 
   expect.soft(response.status).toBe(200)
   await expect(response.text()).resolves.toBe('hello')
+})
+
+it('destroys the idle connection reopened for an aborted request yet to be written when disposed', async () => {
+  await using httpServer = await createTestHttpServer({
+    defineRoutes(router) {
+      router.put('/resource', async ({ req }) => {
+        return new Response(await req.text())
+      })
+    },
+  })
+  interceptor.apply()
+
+  const sockets: Array<net.Socket> = []
+  const onConnected = (message: unknown) => {
+    if (
+      typeof message === 'object' &&
+      message !== null &&
+      'socket' in message &&
+      message.socket instanceof net.Socket
+    ) {
+      sockets.push(message.socket)
+    }
+  }
+  diagnosticsChannel.subscribe('undici:client:connected', onConnected)
+  onTestFinished(() => {
+    diagnosticsChannel.unsubscribe('undici:client:connected', onConnected)
+    sockets.forEach((socket) => socket.destroy())
+  })
+
+  const abortController = new AbortController()
+  const responsePromise = globalThis.fetch(httpServer.http.url('/resource'), {
+    method: 'PUT',
+    // @ts-expect-error Undocumented Node.js property.
+    duplex: 'half',
+    body: new TransformStream<Uint8Array, Uint8Array>().readable,
+    signal: abortController.signal,
+  })
+  await expect.poll(() => sockets.length).toBe(1)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  /**
+   * @note Undici destroys the connection of the aborted request and,
+   * depending on its version, opens a new one in its place, which
+   * nothing is written to.
+   */
+  abortController.abort()
+  await expect(responsePromise).rejects.toThrow(
+    expect.objectContaining({ name: 'AbortError' })
+  )
+  await setTimeout(50)
+
+  interceptor.dispose()
+
+  expect(
+    sockets.filter((socket) => !socket.destroyed),
+    'no connection is left open'
+  ).toEqual([])
 })
