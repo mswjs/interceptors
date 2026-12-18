@@ -79,3 +79,27 @@ it('responds with a stream response to an HTTPS request', async () => {
   expect(response.body).toBeInstanceOf(ReadableStream)
   await expect(response.text()).resolves.toBe('hello world')
 })
+
+it('responds with a stream response before its first chunk is sent', async () => {
+  const stream = new TransformStream<Uint8Array, Uint8Array>()
+
+  interceptor.on('request', ({ controller }) => {
+    controller.respondWith(
+      new Response(stream.readable, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    )
+  })
+
+  const response = await fetch('http://localhost/irrelevant')
+
+  expect.soft(response.status).toBe(200)
+  expect.soft(response.headers.get('content-type')).toBe('text/event-stream')
+
+  const writer = stream.writable.getWriter()
+  await Promise.all([
+    writer.write(encoder.encode('hello world')),
+    writer.close(),
+    expect(response.text()).resolves.toBe('hello world'),
+  ])
+})

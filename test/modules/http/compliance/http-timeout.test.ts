@@ -153,12 +153,11 @@ it('respects a "setTimeout()" on a handled request', async () => {
   expect(request.destroyed).toBe(true)
   expect(timeoutListener).toHaveBeenCalledTimes(1)
   expect(setTimeoutCallback).toHaveBeenCalledTimes(1)
-  expect(errorListener).toHaveBeenCalledWith(
-    expect.objectContaining({
-      code: 'ECONNRESET',
-    })
-  )
-  expect(responseListener).not.toHaveBeenCalled()
+  expect(
+    responseListener,
+    'Receives the response while its body is pending'
+  ).toHaveBeenCalledOnce()
+  expect(errorListener).not.toHaveBeenCalled()
 })
 
 it('respects a "setTimeout()" on a bypassed request', async () => {
@@ -193,15 +192,9 @@ it('respects a "setTimeout()" on a bypassed request', async () => {
 
 it('respects the "socket.setTimeout()" for a handled request', async () => {
   interceptor.on('request', async ({ controller }) => {
-    const stream = new ReadableStream({
-      async start(controller) {
-        // Emulate a long pending response stream to trigger the request timeout.
-        await setTimeout(200)
-        controller.enqueue(new TextEncoder().encode('hello'))
-      },
-    })
-
-    controller.respondWith(new Response(stream))
+    // Emulate a long pending response to trigger the request timeout.
+    await setTimeout(200)
+    controller.respondWith(new Response('hello'))
   })
 
   const request = http.get(httpServer.http.url('/resource').href)

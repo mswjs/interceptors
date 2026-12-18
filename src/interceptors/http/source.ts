@@ -884,9 +884,20 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
       }
       request.signal.addEventListener('abort', cancelReader, { once: true })
 
+      /**
+       * @note `writeHead()` only stores the response headers. Node.js sends
+       * them with the first body chunk. Flush the headers if the stream has
+       * nothing to send right away so the client receives the response
+       * while its body is still pending (e.g. Server-Sent Events).
+       */
+      const flushHeadersImmediate = setImmediate(() => {
+        serverResponse.flushHeaders()
+      })
+
       try {
         while (true) {
           const { done, value } = await reader.read()
+          clearImmediate(flushHeadersImmediate)
 
           if (done) {
             serverResponse.end()
@@ -911,6 +922,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
         socket.destroy()
         return
       } finally {
+        clearImmediate(flushHeadersImmediate)
         request.signal.removeEventListener('abort', cancelReader)
       }
     } else {

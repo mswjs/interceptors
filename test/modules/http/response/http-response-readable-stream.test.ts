@@ -174,6 +174,31 @@ it('supports delays between the mock response stream chunks', async () => {
   expect(chunkTimings[2] - chunkTimings[1]).toBeGreaterThanOrEqual(100)
 })
 
+it('responds with a mocked response stream before its first chunk is sent', async () => {
+  const stream = new TransformStream<Uint8Array, Uint8Array>()
+
+  interceptor.on('request', ({ controller }) => {
+    controller.respondWith(
+      new Response(stream.readable, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    )
+  })
+
+  const request = http.get('http://localhost/stream')
+  const [response] = await toWebResponse(request)
+
+  expect.soft(response.status).toBe(200)
+  expect.soft(response.headers.get('content-type')).toBe('text/event-stream')
+
+  const writer = stream.writable.getWriter()
+  await Promise.all([
+    writer.write(encoder.encode('hello world')),
+    writer.close(),
+    expect(response.text()).resolves.toBe('hello world'),
+  ])
+})
+
 it('handles immediate mock response stream errors as response errors', async () => {
   const streamError = new Error('stream error')
 
