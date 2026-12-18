@@ -868,7 +868,18 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
       })
     }
 
-    if (response.body) {
+    /**
+     * @note A response to a "HEAD" request never has a body. The client
+     * completes it from the headers alone and may reuse the socket for
+     * the next request. Release the body instead of reading it so its
+     * late errors do not destroy the socket that is no longer its own.
+     */
+    if (response.body && request.method === 'HEAD') {
+      response.body.cancel().catch((error) => {
+        httpLogger.verbose('failed to cancel the response body: %o', error)
+      })
+      serverResponse.end()
+    } else if (response.body) {
       const reader = response.body.getReader()
 
       /**
