@@ -1,10 +1,12 @@
 // @vitest-environment node
+import http from 'node:http'
 import net from 'node:net'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { once } from 'node:events'
 import { Agent, fetch } from 'undici'
 import { createTestHttpServer } from '@epic-web/test-server/http'
 import { HttpRequestInterceptor } from '#/src/interceptors/http'
+import { toWebResponse } from '#/test/helpers'
 
 const interceptor = new HttpRequestInterceptor()
 
@@ -253,4 +255,69 @@ it('finishes a mocked response being streamed when disposed', async () => {
       message: 'the mocked connection is closed once the response settles',
     })
     .toBe(0)
+})
+
+it('passes through a request yet to be written when disposed', async () => {
+  await using httpServer = await createTestHttpServer({
+    defineRoutes(router) {
+      router.put('/resource', async ({ req }) => {
+        return new Response(await req.text())
+      })
+    },
+  })
+  interceptor.apply()
+
+  const request = http.request(httpServer.http.url('/resource'), {
+    method: 'PUT',
+  })
+  await once(request, 'socket')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  interceptor.dispose()
+  request.end('hello')
+
+  const [response] = await toWebResponse(request)
+  expect.soft(response.status).toBe(200)
+  await expect(response.text()).resolves.toBe('hello')
+})
+
+it('passes through an Undici request yet to be written when disposed', async () => {
+  await using httpServer = await createTestHttpServer({
+    defineRoutes(router) {
+      router.put('/resource', async ({ req }) => {
+        return new Response(await req.text())
+      })
+    },
+  })
+  interceptor.apply()
+
+  const agent = new Agent()
+  onTestFinished(() => agent.close())
+
+  const url = httpServer.http.url('/resource')
+  const requestBody = new TransformStream<Uint8Array, Uint8Array>()
+  const responsePromise = fetch(url, {
+    method: 'PUT',
+    dispatcher: agent,
+    duplex: 'half',
+    body: requestBody.readable,
+  })
+  await expect
+    .poll(() => getConnectionStats(agent, url.origin)?.connected, {
+      message: 'the client has connected',
+    })
+    .toBe(1)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  interceptor.dispose()
+
+  const writer = requestBody.writable.getWriter()
+  const [response] = await Promise.all([
+    responsePromise,
+    writer.write(new TextEncoder().encode('hello')),
+    writer.close(),
+  ])
+
+  expect.soft(response.status).toBe(200)
+  await expect(response.text()).resolves.toBe('hello')
 })

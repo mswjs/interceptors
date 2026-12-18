@@ -1,4 +1,5 @@
 import net from 'node:net'
+import diagnosticsChannel from 'node:diagnostics_channel'
 import {
   METHODS,
   STATUS_CODES,
@@ -61,6 +62,31 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
     const controller = new AbortController()
     const idleSocketDisposals = new Set<() => void>()
 
+    /**
+     * @note Undici writes the request headers together with the first
+     * chunk of the request body, which may arrive late (e.g. a stream).
+     * Unlike `http.ClientRequest`, it leaves no trace of itself on the
+     * socket, so remember the sockets it connects until their first write.
+     */
+    const pendingUndiciSockets = new WeakSet<net.Socket>()
+    const onUndiciConnected = (message: unknown) => {
+      if (
+        typeof message === 'object' &&
+        message !== null &&
+        'socket' in message &&
+        message.socket instanceof net.Socket
+      ) {
+        pendingUndiciSockets.add(message.socket)
+      }
+    }
+    diagnosticsChannel.subscribe('undici:client:connected', onUndiciConnected)
+    this.subscriptions.push(() => {
+      diagnosticsChannel.unsubscribe(
+        'undici:client:connected',
+        onUndiciConnected
+      )
+    })
+
     this.subscriptions.push(() => {
       // Abort first: the sockets destroyed below close differently
       // once this source is disposed (see "respondWith").
@@ -102,11 +128,23 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
 
         const destroyIdleSocket = () => {
           if (
-            !hasActiveExchange &&
-            socketController.readyState !== SocketController.PASSTHROUGH
+            hasActiveExchange ||
+            socketController.readyState === SocketController.PASSTHROUGH
           ) {
-            socket.destroy()
+            return
           }
+
+          /**
+           * @note A socket whose client is yet to write its request is
+           * not idle. Nothing handles that request once this source is
+           * disposed: let it reach the actual server.
+           */
+          if (isAwaitingHttpRequest() && shouldPassthrough()) {
+            socketController.passthrough()
+            return
+          }
+
+          socket.destroy()
         }
         idleSocketDisposals.add(destroyIdleSocket)
         socket.once('close', () => {
@@ -171,6 +209,21 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * that follow on a kept-alive socket.
          */
         const rawSocket = socketController[kRawSocket]
+
+        /**
+         * @note A socket assigned to an `http.ClientRequest` ("_httpMessage")
+         * or connected by Undici is never waiting for the server to speak
+         * first: these clients read the socket as soon as they get it but
+         * write nothing until they flush the request headers (e.g. a late
+         * `req.end()` or a piped body).
+         */
+        const isAwaitingHttpRequest = () => {
+          return (
+            rawSocket._httpMessage != null ||
+            pendingUndiciSockets.has(rawSocket)
+          )
+        }
+
         const realSocketDestroy = rawSocket.destroy.bind(rawSocket)
         rawSocket.destroy = (error) => {
           abortPendingRequest?.()
@@ -197,6 +250,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          */
         const onRequestData = (chunk: Buffer) => {
           hasActiveExchange = true
+          pendingUndiciSockets.delete(rawSocket)
 
           if (isHttpConnection === false) {
             passthroughNonHttp()
@@ -666,11 +720,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * those writes, including ones from nested ticks of the "connect"
          * listeners, land first.
          *
-         * A socket assigned to an `http.ClientRequest` ("_httpMessage") is
-         * never waiting for the server to speak first: the request reads
-         * the socket as soon as it gets it but writes nothing until it
-         * flushes its headers (e.g. a late `req.end()` or a piped body).
-         * Keep such a socket pending for that write.
+         * Keep the socket of an HTTP client pending for its late write.
          */
         const onClientRead = (event: string | symbol) => {
           if (event !== 'data' && event !== 'readable') {
@@ -682,7 +732,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           setImmediate(() => {
             if (
               isHttpConnection === undefined &&
-              !rawSocket._httpMessage &&
+              !isAwaitingHttpRequest() &&
               shouldPassthrough()
             ) {
               socketController.passthrough()

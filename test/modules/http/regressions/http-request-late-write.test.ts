@@ -1,7 +1,9 @@
 // @vitest-environment node
 import http from 'node:http'
 import https from 'node:https'
+import { Readable } from 'node:stream'
 import { setTimeout } from 'node:timers/promises'
+import { request as undiciRequest } from 'undici'
 import { HttpRequestInterceptor } from '#/src/interceptors/http'
 
 /**
@@ -63,3 +65,64 @@ it.each([
     expect(requestListener).toHaveBeenCalledWith('PUT', url)
   }
 )
+
+it('intercepts an Undici request whose body arrives after the client started reading the socket', async () => {
+  const requestListener = vi.fn()
+  interceptor.on('request', async ({ request, controller }) => {
+    requestListener(request.method, request.url)
+    controller.respondWith(new Response(await request.text()))
+  })
+
+  /**
+   * @note Undici attaches its socket readers on connect but writes
+   * the request headers only with the first chunk of the request body.
+   */
+  const response = await undiciRequest('http://example.test/resource', {
+    method: 'PUT',
+    body: Readable.from(
+      (async function* () {
+        await setTimeout(20)
+        yield 'hello'
+      })()
+    ),
+  })
+
+  expect.soft(response.statusCode).toBe(200)
+  await expect(response.body.text()).resolves.toBe('hello')
+  expect(requestListener).toHaveBeenCalledExactlyOnceWith(
+    'PUT',
+    'http://example.test/resource'
+  )
+})
+
+it('intercepts a global fetch request whose body arrives after the client started reading the socket', async () => {
+  const requestListener = vi.fn()
+  interceptor.on('request', async ({ request, controller }) => {
+    requestListener(request.method, request.url)
+    controller.respondWith(new Response(await request.text()))
+  })
+
+  /**
+   * @note The global fetch uses the Undici bundled with Node.js,
+   * which differs from the installed "undici" package.
+   */
+  const response = await fetch('http://example.test/resource', {
+    method: 'PUT',
+    // @ts-expect-error Undocumented Node.js property.
+    duplex: 'half',
+    body: new ReadableStream({
+      async pull(controller) {
+        await setTimeout(20)
+        controller.enqueue(new TextEncoder().encode('hello'))
+        controller.close()
+      },
+    }),
+  })
+
+  expect.soft(response.status).toBe(200)
+  await expect(response.text()).resolves.toBe('hello')
+  expect(requestListener).toHaveBeenCalledExactlyOnceWith(
+    'PUT',
+    'http://example.test/resource'
+  )
+})
