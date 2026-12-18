@@ -153,9 +153,18 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
            * not idle. Nothing handles that request once this source is
            * disposed: let it reach the actual server.
            */
-          if (hasUnwrittenRequest() && shouldPassthrough()) {
-            socketController.passthrough()
-            return
+          if (hasUnwrittenRequest()) {
+            /**
+             * @note A reused socket stays claimed by its previous exchange
+             * until the next write. Nothing has been written for this
+             * request yet, so there are no buffered writes to lose.
+             */
+            socketController.reset()
+
+            if (shouldPassthrough()) {
+              socketController.passthrough()
+              return
+            }
           }
 
           socket.destroy()

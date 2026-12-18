@@ -380,3 +380,99 @@ it('destroys the idle connection reopened for an aborted request yet to be writt
     'no connection is left open'
   ).toEqual([])
 })
+
+it('passes through a request yet to be written to a reused mocked connection when disposed', async () => {
+  await using httpServer = await createTestHttpServer({
+    defineRoutes(router) {
+      router.put('/resource', async ({ req }) => {
+        return new Response(await req.text())
+      })
+    },
+  })
+  interceptor.apply()
+  interceptor.on('request', ({ controller }) => {
+    controller.respondWith(
+      new Response('mocked', {
+        headers: { 'content-length': '6' },
+      })
+    )
+  })
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+  onTestFinished(() => agent.destroy())
+  const socketFreePromise = once(agent, 'free')
+
+  const url = httpServer.http.url('/resource')
+  const mockedRequest = http.get(url, { agent })
+  const [mockedResponse] = await toWebResponse(mockedRequest)
+  await expect(mockedResponse.text()).resolves.toBe('mocked')
+  await socketFreePromise
+
+  const request = http.request(url, { method: 'PUT', agent })
+  await once(request, 'socket')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  interceptor.dispose()
+  request.end('hello')
+
+  const [response] = await toWebResponse(request)
+  expect.soft(request.reusedSocket).toBe(true)
+  expect.soft(response.status).toBe(200)
+  await expect(response.text()).resolves.toBe('hello')
+})
+
+it('passes through an Undici request yet to be written to a reused mocked connection when disposed', async () => {
+  await using httpServer = await createTestHttpServer({
+    defineRoutes(router) {
+      router.put('/resource', async ({ req }) => {
+        return new Response(await req.text())
+      })
+    },
+  })
+  interceptor.apply()
+  interceptor.on('request', ({ controller }) => {
+    controller.respondWith(
+      new Response('mocked', {
+        headers: { 'content-length': '6' },
+      })
+    )
+  })
+
+  const agent = new Agent()
+  onTestFinished(() => agent.close())
+
+  const url = httpServer.http.url('/resource')
+  const mockedResponse = await fetch(url, { dispatcher: agent })
+  await expect(mockedResponse.text()).resolves.toBe('mocked')
+  await expect
+    .poll(() => getConnectionStats(agent, url.origin)?.free, {
+      message: 'the agent keeps the mocked connection alive',
+    })
+    .toBe(1)
+
+  const requestBody = new TransformStream<Uint8Array, Uint8Array>()
+  const responsePromise = fetch(url, {
+    method: 'PUT',
+    dispatcher: agent,
+    duplex: 'half',
+    body: requestBody.readable,
+  })
+  await expect
+    .poll(() => getConnectionStats(agent, url.origin)?.running, {
+      message: 'the request is dispatched to the kept-alive connection',
+    })
+    .toBe(1)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  interceptor.dispose()
+
+  const writer = requestBody.writable.getWriter()
+  const [response] = await Promise.all([
+    responsePromise,
+    writer.write(new TextEncoder().encode('hello')),
+    writer.close(),
+  ])
+
+  expect.soft(response.status).toBe(200)
+  await expect(response.text()).resolves.toBe('hello')
+})
