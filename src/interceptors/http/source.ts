@@ -1,4 +1,5 @@
 import net from 'node:net'
+import diagnosticsChannel from 'node:diagnostics_channel'
 import {
   METHODS,
   STATUS_CODES,
@@ -61,6 +62,45 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
     const controller = new AbortController()
     const idleSocketDisposals = new Set<() => void>()
 
+    /**
+     * @note Undici writes the request headers together with the first
+     * chunk of the request body, which may arrive late (e.g. a stream).
+     * Unlike `http.ClientRequest`, it leaves no trace of itself on the
+     * socket, so remember the sockets it connects, and the ones it has
+     * dispatched a request to that is yet to be written.
+     */
+    const undiciSockets = new WeakSet<net.Socket>()
+    const undiciRequestSockets = new WeakSet<net.Socket>()
+    const rememberSocket = (sockets: WeakSet<net.Socket>) => {
+      return (message: unknown) => {
+        if (
+          typeof message === 'object' &&
+          message !== null &&
+          'socket' in message &&
+          message.socket instanceof net.Socket
+        ) {
+          sockets.add(message.socket)
+        }
+      }
+    }
+    const onUndiciConnected = rememberSocket(undiciSockets)
+    const onUndiciSendHeaders = rememberSocket(undiciRequestSockets)
+    diagnosticsChannel.subscribe('undici:client:connected', onUndiciConnected)
+    diagnosticsChannel.subscribe(
+      'undici:client:sendHeaders',
+      onUndiciSendHeaders
+    )
+    this.subscriptions.push(() => {
+      diagnosticsChannel.unsubscribe(
+        'undici:client:connected',
+        onUndiciConnected
+      )
+      diagnosticsChannel.unsubscribe(
+        'undici:client:sendHeaders',
+        onUndiciSendHeaders
+      )
+    })
+
     this.subscriptions.push(() => {
       // Abort first: the sockets destroyed below close differently
       // once this source is disposed (see "respondWith").
@@ -102,11 +142,32 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
 
         const destroyIdleSocket = () => {
           if (
-            !hasActiveExchange &&
-            socketController.readyState !== SocketController.PASSTHROUGH
+            hasActiveExchange ||
+            socketController.readyState === SocketController.PASSTHROUGH
           ) {
-            socket.destroy()
+            return
           }
+
+          /**
+           * @note A socket whose client is yet to write its request is
+           * not idle. Nothing handles that request once this source is
+           * disposed: let it reach the actual server.
+           */
+          if (hasUnwrittenRequest()) {
+            /**
+             * @note A reused socket stays claimed by its previous exchange
+             * until the next write. Nothing has been written for this
+             * request yet, so there are no buffered writes to lose.
+             */
+            socketController.reset()
+
+            if (shouldPassthrough()) {
+              socketController.passthrough()
+              return
+            }
+          }
+
+          socket.destroy()
         }
         idleSocketDisposals.add(destroyIdleSocket)
         socket.once('close', () => {
@@ -171,6 +232,38 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * that follow on a kept-alive socket.
          */
         const rawSocket = socketController[kRawSocket]
+
+        /**
+         * @note A socket assigned to an `http.ClientRequest` ("_httpMessage")
+         * or connected by Undici is never waiting for the server to speak
+         * first: these clients read the socket as soon as they get it but
+         * write nothing until they flush the request headers (e.g. a late
+         * `req.end()` or a piped body).
+         */
+        const isHttpClientSocket = () => {
+          return rawSocket._httpMessage != null || undiciSockets.has(rawSocket)
+        }
+
+        /**
+         * @note The socket stays assigned to its `http.ClientRequest` until
+         * the response is read in full, long after the request is written.
+         * Remember the request that has started writing to tell it apart
+         * from the one that is yet to.
+         */
+        let writtenHttpMessage: net.Socket['_httpMessage']
+
+        /**
+         * @note Undici also keeps the connections it has no request for
+         * (e.g. the one it reopens for an aborted request). Those are idle.
+         */
+        const hasUnwrittenRequest = () => {
+          return (
+            (rawSocket._httpMessage != null &&
+              rawSocket._httpMessage !== writtenHttpMessage) ||
+            undiciRequestSockets.has(rawSocket)
+          )
+        }
+
         const realSocketDestroy = rawSocket.destroy.bind(rawSocket)
         rawSocket.destroy = (error) => {
           abortPendingRequest?.()
@@ -197,6 +290,8 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          */
         const onRequestData = (chunk: Buffer) => {
           hasActiveExchange = true
+          writtenHttpMessage = rawSocket._httpMessage
+          undiciRequestSockets.delete(rawSocket)
 
           if (isHttpConnection === false) {
             passthroughNonHttp()
@@ -665,6 +760,8 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * attach their readers right before writing; "setImmediate" lets
          * those writes, including ones from nested ticks of the "connect"
          * listeners, land first.
+         *
+         * Keep the socket of an HTTP client pending for its late write.
          */
         const onClientRead = (event: string | symbol) => {
           if (event !== 'data' && event !== 'readable') {
@@ -674,7 +771,11 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           rawSocket.removeListener('newListener', onClientRead)
 
           setImmediate(() => {
-            if (isHttpConnection === undefined && shouldPassthrough()) {
+            if (
+              isHttpConnection === undefined &&
+              !isHttpClientSocket() &&
+              shouldPassthrough()
+            ) {
               socketController.passthrough()
             }
           })
