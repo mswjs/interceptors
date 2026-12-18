@@ -592,7 +592,17 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
               pendingRequestController = requestController
 
               try {
-                await handleRequest(context)
+                /**
+                 * @note Handle the request outside of its own request context.
+                 * The listeners are not a part of the request they handle, so
+                 * the connections they open (e.g. a server-first TCP socket)
+                 * must not be attributed to it and kept pending for an HTTP
+                 * request that never comes.
+                 * @see https://github.com/mswjs/msw/issues/2842
+                 */
+                await requestContext.exit(() => {
+                  return handleRequest(context)
+                })
               } finally {
                 pendingRequestController = undefined
                 abortPendingRequest = undefined
@@ -868,7 +878,24 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
       })
     }
 
-    if (response.body) {
+    /**
+     * @note A response to a "HEAD" request and a zero-length response
+     * never have a body. The client completes them from the headers alone
+     * and may reuse the socket for the next request. Release the body
+     * instead of reading it so its late errors do not destroy the socket
+     * that is no longer its own.
+     */
+    const isBodilessResponse =
+      request.method === 'HEAD' ||
+      (response.headers.get('content-length') === '0' &&
+        !response.headers.has('transfer-encoding'))
+
+    if (response.body && isBodilessResponse) {
+      response.body.cancel().catch((error) => {
+        httpLogger.verbose('failed to cancel the response body: %o', error)
+      })
+      serverResponse.end()
+    } else if (response.body) {
       const reader = response.body.getReader()
 
       /**
@@ -884,9 +911,20 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
       }
       request.signal.addEventListener('abort', cancelReader, { once: true })
 
+      /**
+       * @note `writeHead()` only stores the response headers. Node.js sends
+       * them with the first body chunk. Flush the headers if the stream has
+       * nothing to send right away so the client receives the response
+       * while its body is still pending (e.g. Server-Sent Events).
+       */
+      const flushHeadersImmediate = setImmediate(() => {
+        serverResponse.flushHeaders()
+      })
+
       try {
         while (true) {
           const { done, value } = await reader.read()
+          clearImmediate(flushHeadersImmediate)
 
           if (done) {
             serverResponse.end()
@@ -911,6 +949,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
         socket.destroy()
         return
       } finally {
+        clearImmediate(flushHeadersImmediate)
         request.signal.removeEventListener('abort', cancelReader)
       }
     } else {

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import http from 'node:http'
+import { once } from 'node:events'
 import { Readable } from 'node:stream'
 import { performance } from 'node:perf_hooks'
 import { setTimeout } from 'node:timers/promises'
@@ -172,6 +173,31 @@ it('supports delays between the mock response stream chunks', async () => {
   const chunkTimings = responseChunks.map((chunk) => chunk.timestamp)
   expect(chunkTimings[1] - chunkTimings[0]).toBeGreaterThanOrEqual(100)
   expect(chunkTimings[2] - chunkTimings[1]).toBeGreaterThanOrEqual(100)
+})
+
+it('responds with a mocked response stream before its first chunk is sent', async () => {
+  const stream = new TransformStream<Uint8Array, Uint8Array>()
+
+  interceptor.on('request', ({ controller }) => {
+    controller.respondWith(
+      new Response(stream.readable, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    )
+  })
+
+  const request = http.get('http://localhost/stream')
+  const [response] = await toWebResponse(request)
+
+  expect.soft(response.status).toBe(200)
+  expect.soft(response.headers.get('content-type')).toBe('text/event-stream')
+
+  const writer = stream.writable.getWriter()
+  await Promise.all([
+    writer.write(encoder.encode('hello world')),
+    writer.close(),
+    expect(response.text()).resolves.toBe('hello world'),
+  ])
 })
 
 it('handles immediate mock response stream errors as response errors', async () => {
@@ -461,4 +487,36 @@ it('treats unhandled exceptions during mock response stream as response errors',
       message: 'aborted',
     })
   )
+})
+
+it('does not fail the next request on the same socket if the stream of a zero-length mocked response errors', async () => {
+  const stream = new TransformStream<Uint8Array, Uint8Array>()
+
+  interceptor.on('request', ({ request, controller }) => {
+    if (request.url.endsWith('/empty')) {
+      return controller.respondWith(
+        new Response(stream.readable, {
+          headers: { 'content-length': '0' },
+        })
+      )
+    }
+
+    controller.respondWith(new Response('hello world'))
+  })
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+  onTestFinished(() => agent.destroy())
+  const socketFreePromise = once(agent, 'free')
+
+  const emptyRequest = http.get('http://localhost/empty', { agent })
+  const [emptyResponse] = await toWebResponse(emptyRequest)
+  await expect(emptyResponse.text()).resolves.toBe('')
+  await socketFreePromise
+
+  const nextRequest = http.get('http://localhost/resource', { agent })
+  await stream.writable.abort(new Error('stream error'))
+
+  const [nextResponse] = await toWebResponse(nextRequest)
+  expect.soft(nextRequest.reusedSocket).toBe(true)
+  await expect(nextResponse.text()).resolves.toBe('hello world')
 })
