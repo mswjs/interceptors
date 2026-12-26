@@ -1,5 +1,6 @@
 import { WebSocketInterceptor } from '@mswjs/interceptors/WebSocket'
 import { getTestServer } from '#/test/setup/vitest'
+import { waitForWebSocketEvent } from '../utils/wait-for-web-socket-event'
 
 const server = getTestServer()
 const interceptor = new WebSocketInterceptor()
@@ -101,4 +102,24 @@ it('delivers a mocked message before the server messages that follow it', async 
     .poll(() => clientMessageListener)
     .toHaveBeenNthCalledWith(2, new TextEncoder().encode('hello').buffer)
   expect(clientMessageListener).toHaveBeenCalledTimes(2)
+})
+
+it('does not forward the server messages after the client closes', async () => {
+  interceptor.once('connection', ({ client, server }) => {
+    server.connect()
+    server.addEventListener('message', (event) => {
+      if (event.data === 'hello world') {
+        client.close()
+      }
+    })
+  })
+
+  const clientMessageListener = vi.fn()
+  const ws = new WebSocket(server.ws.url('/?greet&greet-binary'))
+  ws.binaryType = 'arraybuffer'
+  ws.onmessage = (event) => clientMessageListener(event.data)
+
+  await waitForWebSocketEvent('close', ws)
+
+  expect(clientMessageListener).toHaveBeenCalledExactlyOnceWith('hello world')
 })

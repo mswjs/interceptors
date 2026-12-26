@@ -432,7 +432,7 @@ export class WebSocketServerConnection<
      * Preventing the default on the message event stops this.
      */
     queueMicrotask(() => {
-      if (!defaultPrevented) {
+      if (!defaultPrevented && this.client.readyState !== WebSocket.CLOSED) {
         this.client.dispatchEvent(
           bindEvent(
             /**
