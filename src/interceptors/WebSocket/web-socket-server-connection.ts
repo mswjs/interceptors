@@ -427,6 +427,31 @@ export class WebSocketServerConnection<
       : [event.data]
     let defaultPrevented = false
 
+    /**
+     * @note Forward the incoming server events to the client.
+     * Preventing the default on the message event stops this.
+     */
+    queueMicrotask(() => {
+      if (!defaultPrevented && this.client.readyState !== WebSocket.CLOSED) {
+        this.client.dispatchEvent(
+          bindEvent(
+            /**
+             * @note Bind the forwarded original server events
+             * to the mock WebSocket instance so it would
+             * dispatch them straight away.
+             */
+            this.client,
+            // Clone the message event again to prevent
+            // the "already being dispatched" exception.
+            new MessageEvent('message', {
+              data: event.data,
+              origin: event.origin,
+            })
+          )
+        )
+      }
+    })
+
     for (const data of messages) {
       // Clone the event to dispatch it on this class
       // once again and prevent the "already being dispatched"
@@ -450,29 +475,6 @@ export class WebSocketServerConnection<
        */
       this[kEmitter].dispatchEvent(messageEvent)
       defaultPrevented ||= messageEvent.defaultPrevented
-    }
-
-    /**
-     * @note Forward the incoming server events to the client.
-     * Preventing the default on the message event stops this.
-     */
-    if (!defaultPrevented) {
-      this.client.dispatchEvent(
-        bindEvent(
-          /**
-           * @note Bind the forwarded original server events
-           * to the mock WebSocket instance so it would
-           * dispatch them straight away.
-           */
-          this.client,
-          // Clone the message event again to prevent
-          // the "already being dispatched" exception.
-          new MessageEvent('message', {
-            data: event.data,
-            origin: event.origin,
-          })
-        )
-      )
     }
   }
 
