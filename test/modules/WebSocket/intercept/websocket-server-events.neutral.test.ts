@@ -30,7 +30,7 @@ it('emits a MessageEvent on incoming server message', async () => {
 
   // Must dispatch the correct incoming server MessageEvent.
   await vi.waitFor(() => {
-    expect(serverMessageListener).toHaveBeenCalledTimes(1)
+    expect(serverMessageListener).toHaveBeenCalledOnce()
     const event = serverMessageListener.mock.calls[0][0] as MessageEvent
 
     expect(event).toBeInstanceOf(MessageEvent)
@@ -43,7 +43,7 @@ it('emits a MessageEvent on incoming server message', async () => {
 
   // Must dispatch the correct received client MessageEvent.
   await vi.waitFor(() => {
-    expect(clientMessageListener).toBeCalledTimes(1)
+    expect(clientMessageListener).toHaveBeenCalledOnce()
 
     const event = clientMessageListener.mock.calls[0][0] as MessageEvent
     expect(event).toBeInstanceOf(MessageEvent)
@@ -70,9 +70,34 @@ it('prevents the default server-to-client message forwarding', async () => {
   ws.onmessage = (event) => clientMessageListener(event)
 
   await vi.waitFor(() => {
-    expect(serverMessageListener).toHaveBeenCalledTimes(1)
+    expect(serverMessageListener).toHaveBeenCalledOnce()
     expect(clientMessageListener).not.toHaveBeenCalled()
   })
 
   ws.close()
+})
+
+it('delivers a mocked message before the server messages that follow it', async () => {
+  interceptor.once('connection', ({ client, server }) => {
+    server.connect()
+    server.addEventListener('message', (event) => {
+      if (event.data === 'hello world') {
+        event.preventDefault()
+        client.send('mocked hello world')
+      }
+    })
+  })
+
+  const clientMessageListener = vi.fn()
+  const ws = new WebSocket(server.ws.url('/?greet&greet-binary'))
+  onTestFinished(() => ws.close())
+  ws.binaryType = 'arraybuffer'
+  ws.onmessage = (event) => clientMessageListener(event.data)
+
+  await expect
+    .poll(() => clientMessageListener)
+    .toHaveBeenNthCalledWith(1, 'mocked hello world')
+  await expect
+    .poll(() => clientMessageListener)
+    .toHaveBeenNthCalledWith(2, new TextEncoder().encode('hello').buffer)
 })
