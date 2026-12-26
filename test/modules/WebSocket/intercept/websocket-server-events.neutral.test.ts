@@ -100,4 +100,5 @@ it('delivers a mocked message before the server messages that follow it', async 
   await expect
     .poll(() => clientMessageListener)
     .toHaveBeenNthCalledWith(2, new TextEncoder().encode('hello').buffer)
+  expect(clientMessageListener).toHaveBeenCalledTimes(2)
 })
